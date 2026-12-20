@@ -412,6 +412,10 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
     const [flipH, setFlipH] = useState(false);
     const [flipV, setFlipV] = useState(false);
     const [zoom, setZoom] = useState(1);
+    const [pan, setPan] = useState({ x: 0, y: 0 });
+    const [isPanning, setIsPanning] = useState(false);
+    const [isSpacePressed, setIsSpacePressed] = useState(false);
+    const panStartRef = useRef<{ pointerId: number; x: number; y: number; panX: number; panY: number } | null>(null);
 
     // History
     const [history, setHistory] = useState<Array<{
@@ -430,6 +434,8 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
     const baseCanvasRef = useRef<HTMLCanvasElement>(null);
     const sourceDataRef = useRef<ImageData | null>(null);
     const displaySizeRef = useRef<{ width: number; height: number; naturalWidth: number; naturalHeight: number } | null>(null);
+    const pointerSurfaceRef = useRef<HTMLDivElement>(null);
+    const activePointerIdRef = useRef<number | null>(null);
 
     // Generative fill prompt
     const [fillPrompt, setFillPrompt] = useState('');
@@ -454,11 +460,51 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
     // mouse coords equal canvas-internal coords 1:1 (no scaling needed) and
     // the canvas never falls back to its 300×150 default.
     const [canvasSizeTick, setCanvasSizeTick] = useState(0);
+    const [displaySize, setDisplaySize] = useState({ width: 0, height: 0 });
     useEffect(() => {
-        const canvas = canvasRef.current;
-        if (!canvas) return;
+        const isTyping = () => {
+            const el = document.activeElement;
+            return el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement || (el instanceof HTMLElement && el.isContentEditable);
+        };
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (isTyping()) return;
+            if (e.code === 'Space') {
+                e.preventDefault();
+                setIsSpacePressed(true);
+            }
+            if (e.key === '+' || e.key === '=') {
+                e.preventDefault();
+                setZoom(z => Math.min(8, Math.round((z + 0.25) * 100) / 100));
+            } else if (e.key === '-' || e.key === '_') {
+                e.preventDefault();
+                setZoom(z => Math.max(0.25, Math.round((z - 0.25) * 100) / 100));
+            } else if (e.key === '0') {
+                e.preventDefault();
+                setZoom(1);
+                setPan({ x: 0, y: 0 });
+            }
+        };
+        const onKeyUp = (e: KeyboardEvent) => {
+            if (e.code === 'Space') setIsSpacePressed(false);
+        };
+        const resetSpace = () => setIsSpacePressed(false);
+        window.addEventListener('keydown', onKeyDown);
+        window.addEventListener('keyup', onKeyUp);
+        window.addEventListener('blur', resetSpace);
+        return () => {
+            window.removeEventListener('keydown', onKeyDown);
+            window.removeEventListener('keyup', onKeyUp);
+            window.removeEventListener('blur', resetSpace);
+        };
+    }, []);
+    useEffect(() => {
+        const surface = pointerSurfaceRef.current;
+        const container = containerRef.current;
+        if (!surface || !container) return;
         const sync = () => {
-            const r = canvas.getBoundingClientRect();
+            const canvas = canvasRef.current;
+            if (!canvas) return;
+            const r = surface.getBoundingClientRect();
             const w = Math.round(r.width);
             const h = Math.round(r.height);
             if (w > 0 && h > 0 && (canvas.width !== w || canvas.height !== h)) {
@@ -469,9 +515,9 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
         };
         sync();
         const ro = new ResizeObserver(sync);
-        ro.observe(canvas);
+        ro.observe(surface);
         return () => ro.disconnect();
-    }, [imageSrc]);
+    }, [imageSrc, displaySize]);
 
     // Keep a live HTMLImageElement for the baked layer so we can blit it
     // onto the canvas on every render without decoding a new image each time.
@@ -512,9 +558,17 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
         if (!natW || !natH) return;
 
         const rect = container.getBoundingClientRect();
-        const scale = Math.min(1, rect.width / natW, rect.height / natH);
-        const w = Math.round(natW * scale);
-        const h = Math.round(natH * scale);
+        // Keep the fitted photo centered in the actual workspace with equal
+        // breathing room on every side. Pan/zoom are view-only transforms.
+        const style = window.getComputedStyle(container);
+        const horizontalPadding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+        const verticalPadding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+        const availableW = Math.max(1, rect.width - horizontalPadding);
+        const availableH = Math.max(1, rect.height - verticalPadding);
+        const scale = Math.min(1, availableW / natW, availableH / natH);
+        const w = Math.max(1, Math.round(natW * scale));
+        const h = Math.max(1, Math.round(natH * scale));
+        setDisplaySize(prev => prev.width === w && prev.height === h ? prev : { width: w, height: h });
 
         if (base.width !== w || base.height !== h || !sourceDataRef.current) {
             base.width = w;
@@ -568,11 +622,9 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
 
         ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-        // Draw the baked (rasterized shapes/text) layer first
-        if (bakedImgRef.current) {
-            ctx.globalCompositeOperation = 'source-over';
-            ctx.drawImage(bakedImgRef.current, 0, 0);
-        }
+        // The overlay is for editing layers only. bakedLayer contains the
+        // original image, so drawing it here would composite the source image
+        // on top of itself. The base canvas already renders the source once.
 
         // Draw all completed strokes
         strokes.forEach(stroke => {
@@ -657,25 +709,128 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
 
     // Calculate CSS transform from adjustments
     const calculateImageStyle = useCallback((): React.CSSProperties => ({
-        transform: `rotate(${rotation}deg) scaleX(${flipH ? -1 : 1}) scaleY(${flipV ? -1 : 1}) scale(${zoom})`,
+        transform: `rotate(${rotation}deg) scaleX(${flipH ? -1 : 1}) scaleY(${flipV ? -1 : 1})`,
         maxWidth: '100%',
         maxHeight: '100%',
         objectFit: 'contain' as const,
         display: 'block'
-    }), [rotation, flipH, flipV, zoom]);
+    }), [rotation, flipH, flipV]);
+
+    useEffect(() => {
+        const container = containerRef.current;
+        if (!container) return;
+        const onWheel = (e: WheelEvent) => {
+            // Pinch gestures arrive as ctrl-wheel in Chromium. Also support a
+            // normal vertical wheel over the photo for an explicit zoom action.
+            const zoomGesture = e.ctrlKey || e.metaKey || Math.abs(e.deltaY) >= Math.abs(e.deltaX);
+            if (zoomGesture) {
+                e.preventDefault();
+                const delta = Math.max(-0.25, Math.min(0.25, -e.deltaY * 0.0015));
+                setZoom(z => Math.max(0.25, Math.min(8, Math.round((z + delta) * 100) / 100)));
+            } else if (e.shiftKey) {
+                setPan(p => ({ ...p, x: p.x - (e.deltaX || e.deltaY) }));
+            } else {
+                setPan(p => ({ x: p.x - e.deltaX, y: p.y - e.deltaY }));
+            }
+        };
+        // React's wheel listener can be passive; this one must cancel browser
+        // zoom/scroll while the pointer is over the editing stage.
+        container.addEventListener('wheel', onWheel, { passive: false });
+        return () => container.removeEventListener('wheel', onWheel);
+    }, [imageSrc]);
 
     // Get coordinates relative to image
-    const getImageCoords = (e: React.MouseEvent) => {
+    const getImageCoords = (e: React.PointerEvent) => {
+        const surface = pointerSurfaceRef.current;
+        if (!surface) return null;
         const canvas = canvasRef.current;
         if (!canvas) return null;
-        const canvasRect = canvas.getBoundingClientRect();
-        const x = e.clientX - canvasRect.left;
-        const y = e.clientY - canvasRect.top;
-        return { x, y, imageWidth: canvasRect.width, imageHeight: canvasRect.height };
+        const surfaceRect = surface.getBoundingClientRect();
+        const baseRect = baseCanvasRef.current?.getBoundingClientRect() || surfaceRect;
+        const scaleX = Math.max(baseRect.width, 1) / canvas.width;
+        const scaleY = Math.max(baseRect.height, 1) / canvas.height;
+        // Inverse of the shared pan/zoom view transform. Map into the actual
+        // image box so brush, shape, text, and selection coordinates remain
+        // correct at every zoom level and when the image is not centered.
+        const x = (e.clientX - baseRect.left) / scaleX;
+        const y = (e.clientY - baseRect.top) / scaleY;
+        return { x, y, imageWidth: canvas.width, imageHeight: canvas.height };
     };
 
-    // Mouse handlers
-    const handleMouseDown = (e: React.MouseEvent) => {
+    const releasePointer = (e: React.PointerEvent) => {
+        if (activePointerIdRef.current !== e.pointerId) return;
+        if (panStartRef.current?.pointerId === e.pointerId) {
+            panStartRef.current = null;
+            setIsPanning(false);
+        }
+        const target = e.currentTarget as HTMLElement;
+        if (target.hasPointerCapture(e.pointerId)) {
+            target.releasePointerCapture(e.pointerId);
+        }
+        activePointerIdRef.current = null;
+    };
+
+    const beginPan = (e: React.PointerEvent<HTMLDivElement>) => {
+        if (!e.isPrimary) return;
+        if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.currentTarget.focus({ preventScroll: true });
+        e.currentTarget.setPointerCapture(e.pointerId);
+        activePointerIdRef.current = e.pointerId;
+        panStartRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
+        setIsPanning(true);
+    };
+
+    const handleWorkspacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+        // Pan from anywhere on the stage, including the empty area around it.
+        if (activeTool === 'move' || isSpacePressed || e.button === 1) beginPan(e);
+    };
+
+    // Pointer handlers keep mouse, pen, and touch on the same interaction
+    // path. Capture means a stroke continues outside the canvas and cannot
+    // become a native image/thumbnail drag or a text selection.
+    const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+        if (!e.isPrimary) return;
+        const wantsPan = activeTool === 'move' || isSpacePressed || e.button === 1;
+        if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (wantsPan) {
+            beginPan(e);
+            return;
+        }
+        e.currentTarget.focus({ preventScroll: true });
+        e.currentTarget.setPointerCapture(e.pointerId);
+        activePointerIdRef.current = e.pointerId;
+        handlePointerDownOnSurface(e);
+    };
+
+    const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+        if (activePointerIdRef.current !== e.pointerId) return;
+        e.preventDefault();
+        const start = panStartRef.current;
+        if (start?.pointerId === e.pointerId) {
+            setPan({ x: start.panX + e.clientX - start.x, y: start.panY + e.clientY - start.y });
+            return;
+        }
+        handlePointerMoveOnSurface(e);
+    };
+
+    const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+        if (activePointerIdRef.current !== e.pointerId) return;
+        e.preventDefault();
+        finishPointerInteraction();
+        releasePointer(e);
+    };
+
+    const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+        if (activePointerIdRef.current !== e.pointerId) return;
+        finishPointerInteraction();
+        releasePointer(e);
+    };
+
+    const handlePointerDownOnSurface = (e: React.PointerEvent) => {
         const coords = getImageCoords(e);
         if (!coords) return;
 
@@ -767,7 +922,7 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
         }
     };
 
-    const handleMouseMove = (e: React.MouseEvent) => {
+    const handlePointerMoveOnSurface = (e: React.PointerEvent) => {
         const coords = getImageCoords(e);
         if (!coords) return;
 
@@ -808,7 +963,7 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
         }
     };
 
-    const handleMouseUp = () => {
+    const finishPointerInteraction = () => {
         // Finish text drag
         if (draggingTextId) {
             setDraggingTextId(null);
@@ -1066,6 +1221,7 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
         setFlipH(false);
         setFlipV(false);
         setZoom(1);
+        setPan({ x: 0, y: 0 });
         pushHistory();
     };
 
@@ -1081,7 +1237,9 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
     }
 
     return (
-        <div className={`flex flex-col h-full bg-gray-900 text-white ${className}`}>
+        <div className={`flex flex-col h-full min-h-0 overflow-hidden bg-gray-900 text-white ${className}`}>
+            {/* Off-screen export target. It must be mounted for Save/Export. */}
+            <canvas ref={exportCanvasRef} style={{ display: 'none' }} aria-hidden="true" />
             {/* Header */}
             {showHeader && (
                 <div className="flex items-center justify-between px-4 py-2 border-b border-gray-700 bg-gray-800">
@@ -1106,6 +1264,16 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
                             <FlipVertical size={18} />
                         </button>
                         <div className="border-l border-gray-600 h-6 mx-2" />
+                        <button onClick={() => setZoom(z => Math.max(0.25, Math.round((z - 0.25) * 100) / 100))} className="p-2 rounded hover:bg-gray-700" title="Zoom out (-)">
+                            <ZoomOut size={18} />
+                        </button>
+                        <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} className="px-1 text-xs tabular-nums min-w-12 hover:bg-gray-700 rounded" title="Fit image / reset pan (0)">
+                            {Math.round(zoom * 100)}%
+                        </button>
+                        <button onClick={() => setZoom(z => Math.min(8, Math.round((z + 0.25) * 100) / 100))} className="p-2 rounded hover:bg-gray-700" title="Zoom in (+)">
+                            <ZoomIn size={18} />
+                        </button>
+                        <div className="border-l border-gray-600 h-6 mx-2" />
                         <button onClick={downloadImage} className="px-3 py-1 bg-gray-700 rounded text-sm hover:bg-gray-600 flex items-center gap-1">
                             <Download size={14} /> Export
                         </button>
@@ -1123,13 +1291,13 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
                 </div>
             )}
 
-            <div className="flex-1 flex overflow-hidden">
+            <div className="flex-1 flex min-h-0 overflow-hidden">
                 {/* Toolbar */}
                 <div className="w-14 border-r border-gray-700 flex flex-col items-center py-2 gap-1 bg-gray-800 overflow-y-auto">
                     <ToolButton active={activeTool === 'select'} onClick={() => setActiveTool('select')} title="Select">
                         <CursorIcon />
                     </ToolButton>
-                    <ToolButton active={activeTool === 'move'} onClick={() => setActiveTool('move')} title="Move">
+                    <ToolButton active={activeTool === 'move'} onClick={() => setActiveTool('move')} title="Pan canvas (Space-drag or middle-drag)">
                         <Move size={20} />
                     </ToolButton>
 
@@ -1229,13 +1397,20 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
                 {/* Canvas Area */}
                 <div
                     ref={containerRef}
-                    className="flex-1 flex items-center justify-center p-4 overflow-hidden relative bg-gray-800/50"
-                    onMouseDown={handleMouseDown}
-                    onMouseMove={handleMouseMove}
-                    onMouseUp={handleMouseUp}
-                    onMouseLeave={handleMouseUp}
+                    className="flex-1 min-w-0 min-h-0 flex items-center justify-center p-4 overflow-hidden relative bg-gray-800/50"
+                    onDragStart={(e) => e.preventDefault()}
+                    onPointerDown={handleWorkspacePointerDown}
+                    onPointerMove={handlePointerMove}
+                    onPointerUp={handlePointerUp}
+                    onPointerCancel={handlePointerCancel}
+                    onLostPointerCapture={handlePointerCancel}
+                    onContextMenu={(e) => {
+                        if (activePointerIdRef.current !== null) e.preventDefault();
+                    }}
                     style={{
-                        cursor: activeTool === 'text' ? 'text' :
+                        padding: 24,
+                        cursor: activeTool === 'move' || isSpacePressed ? (isPanning ? 'grabbing' : 'grab') :
+                            activeTool === 'text' ? 'text' :
                             activeTool === 'lasso' ? 'crosshair' :
                             activeTool === 'brush' || activeTool === 'eraser' ? 'crosshair' :
                             activeTool === 'eyedropper' ? 'crosshair' :
@@ -1243,12 +1418,26 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
                             'default'
                     }}
                 >
-                    <div className="relative inline-block">
+                    <div
+                        className="relative shrink-0"
+                        data-testid="image-canvas-stage"
+                        style={{
+                            width: displaySize.width || undefined,
+                            height: displaySize.height || undefined,
+                            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                            transformOrigin: 'center center',
+                        }}
+                    >
                         <img
                             ref={imageRef}
                             src={imageSrc}
-                            alt="Editing"
-                            className="hidden"
+                            alt="Editing source"
+                            aria-hidden="true"
+                            // Vixynt's Tailwind scan does not include npcts,
+                            // so `hidden` would not actually hide this image.
+                            style={{ display: 'none' }}
+                            draggable={false}
+                            onDragStart={(e) => e.preventDefault()}
                             onLoad={() => {
                                 setCanvasSizeTick(t => t + 1);
                                 setImageLoadTick(t => t + 1);
@@ -1256,16 +1445,35 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
                         />
                         <canvas
                             ref={baseCanvasRef}
-                            className="max-w-full max-h-full"
-                            style={calculateImageStyle()}
+                            className="block w-full h-full select-none"
+                            draggable={false}
+                            onDragStart={(e) => e.preventDefault()}
+                            style={{ ...calculateImageStyle(), pointerEvents: 'none' }}
                         />
 
                         {/* Drawing Canvas */}
+                        <div
+                            ref={pointerSurfaceRef}
+                            role="application"
+                            aria-label="Image editing canvas"
+                            tabIndex={0}
+                            className="absolute inset-0 z-[5] outline-none"
+                            style={{ touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none', WebkitUserDrag: 'none' } as React.CSSProperties}
+                            onPointerDown={handlePointerDown}
+                            onPointerMove={handlePointerMove}
+                            onPointerUp={handlePointerUp}
+                            onPointerCancel={handlePointerCancel}
+                            onLostPointerCapture={handlePointerCancel}
+                            onDragStart={(e) => e.preventDefault()}
+                        >
+                        {isPanning && <div className="absolute inset-0 z-20" />}
                         <canvas
                             ref={canvasRef}
                             className="absolute top-0 left-0 pointer-events-none"
+                            draggable={false}
                             style={{ width: '100%', height: '100%' }}
                         />
+                        </div>
 
                         {/* Shapes */}
                         <svg className="absolute inset-0 pointer-events-none" style={{ width: '100%', height: '100%' }}>
@@ -1382,25 +1590,30 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
                                     outline: isSelected ? '1px dashed rgba(96,165,250,0.8)' : 'none',
                                     outlineOffset: '2px',
                                 }}
-                                onMouseDown={(e) => {
-                                    // Don't let this click bubble up to the canvas container's
-                                    // handleMouseDown, which would spawn a NEW text layer when
-                                    // the user is actually trying to click/edit/drag this one.
+                                onPointerDown={(e) => {
+                                    if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
+                                    e.preventDefault();
                                     e.stopPropagation();
+                                    e.currentTarget.setPointerCapture(e.pointerId);
+                                    activePointerIdRef.current = e.pointerId;
                                     setSelectedTextId(text.id);
-                                    if (editingTextId === text.id) return; // already editing, let input receive focus
+                                    if (editingTextId === text.id) return;
                                     const coords = getImageCoords(e);
                                     if (coords) {
                                         dragOffsetRef.current = { x: coords.x - text.x, y: coords.y - text.y };
                                     }
                                     setDraggingTextId(text.id);
                                 }}
+                                onPointerMove={handlePointerMove}
+                                onPointerUp={handlePointerUp}
+                                onPointerCancel={handlePointerCancel}
+                                onLostPointerCapture={handlePointerCancel}
                                 onDoubleClick={(e) => { e.stopPropagation(); setEditingTextId(text.id); }}
                             >
                                 {isSelected && (
                                     <>
                                         <button
-                                            onMouseDown={(e) => { e.stopPropagation(); }}
+                                            onPointerDown={(e) => { e.stopPropagation(); }}
                                             onClick={(e) => {
                                                 e.stopPropagation();
                                                 setTextLayers(prev => prev.filter(t => t.id !== text.id));
@@ -1416,7 +1629,7 @@ export const ImageEditor: React.FC<ImageEditorProps> = ({
                                         </button>
                                         {/* Floating properties popover — above the text, compact */}
                                         <div
-                                            onMouseDown={(e) => e.stopPropagation()}
+                                            onPointerDown={(e) => e.stopPropagation()}
                                             className="absolute flex items-center gap-2 px-2 py-1 rounded-md bg-gray-900/95 border border-gray-700 shadow-lg text-xs whitespace-nowrap"
                                             style={{ bottom: 'calc(100% + 10px)', left: 0, zIndex: 12 }}
                                         >
